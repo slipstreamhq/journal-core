@@ -1,0 +1,21 @@
+[package]
+name         = "journal-core"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "Apache-2.0 OR MIT"
+authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
+repository   = "https://github.com/slipstreamhq/journal-core"
+readme       = "README.md"
+description  = "Pure-Rust, runtime-agnostic #![no_std] event-sourcing WAL framing (CRC32C, torn-tail recovery, atomic snapshots, offset checkpoints), Orleans-style durable reminders, and sequential CQRS projections."
+keywords     = ["wal", "event-sourcing", "cqrs", "reminders", "no-std"]
+categories   = ["algorithms", "database-implementations", "encoding", "no-std"]
+
+[dependencies]
+
+[dev-dependencies]
+futures-lite = "2"
+stateright   = "0.31"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
