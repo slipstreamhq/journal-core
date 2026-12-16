@@ -17,6 +17,78 @@ use journal_core::{
 use stateright::{Checker, Model, Property};
 
 #[test]
+fn crc32c_slicing_matches_rfc3720_vectors_and_bitwise_oracle() {
+    fn bitwise_crc32c_update(current: u32, bytes: &[u8]) -> u32 {
+        const POLY: u32 = 0x82F6_3B78;
+        let mut crc = !current;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ POLY;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    // RFC 3720 Appendix B.4 / standard Castagnoli test vectors.
+    assert_eq!(crc32c(b""), 0x0000_0000);
+    assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+    assert_eq!(crc32c(&[0x00u8; 32]), 0x8a91_36aa);
+    assert_eq!(crc32c(&[0xffu8; 32]), 0x62a8_ab43);
+    let ascending: Vec<u8> = (0u8..32).collect();
+    assert_eq!(crc32c(&ascending), 0x46dd_794e);
+    let descending: Vec<u8> = (0u8..32).rev().collect();
+    assert_eq!(crc32c(&descending), 0x113f_db5c);
+    let iscsi_pdu: [u8; 48] = [
+        0x01, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00,
+        0x00, 0x18, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+    ];
+    assert_eq!(crc32c(&iscsi_pdu), 0xd996_3a56);
+
+    // Deterministic pseudo-random buffer for differential oracle checks.
+    let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+    let mut buf = vec![0u8; 8192 + 16];
+    for b in &mut buf {
+        seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        *b = (seed >> 24) as u8;
+    }
+
+    // Check every length 0..=129 across all 8 sub-word alignments and non-zero initial states.
+    for align in 0..8 {
+        for len in 0..=129 {
+            let slice = &buf[align..align + len];
+            let expected = bitwise_crc32c_update(0, slice);
+            assert_eq!(crc32c(slice), expected, "align={align} len={len}");
+
+            let init = ((align as u32) << 24) ^ ((len as u32).wrapping_mul(0x9e37_79b9));
+            assert_eq!(
+                crc32c_update(init, slice),
+                bitwise_crc32c_update(init, slice),
+                "init={init:#x} align={align} len={len}"
+            );
+        }
+    }
+
+    // Check 8 KiB payload and incremental chunked updates across odd split sizes.
+    let full = &buf[3..3 + 8192];
+    let expected_full = bitwise_crc32c_update(0, full);
+    assert_eq!(crc32c(full), expected_full);
+    for split in [1usize, 3, 4, 5, 7, 8, 9, 13, 16, 31, 64, 127] {
+        let mut acc = 0u32;
+        for chunk in full.chunks(split) {
+            acc = crc32c_update(acc, chunk);
+        }
+        assert_eq!(acc, expected_full, "chunk split={split}");
+    }
+}
+
+#[test]
 fn wal_crc32c_segments_torn_tail_snapshots_offsets_and_stems() {
     assert_eq!(crc32c(b"123456789"), 0xe306_9283);
     assert_eq!(

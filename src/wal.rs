@@ -107,8 +107,9 @@ pub enum WalRecordKind {
 
 const CRC32C_POLY: u32 = 0x82F6_3B78;
 
-const CRC32C_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+/// Compile-time slicing-by-16 lookup tables for reflected Castagnoli CRC-32C (16 KiB).
+const CRC32C_TABLES: [[u32; 256]; 16] = {
+    let mut tables = [[0u32; 256]; 16];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -121,10 +122,21 @@ const CRC32C_TABLE: [u32; 256] = {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+
+    let mut t = 1usize;
+    while t < 16 {
+        let mut idx = 0usize;
+        while idx < 256 {
+            let prev = tables[t - 1][idx];
+            tables[t][idx] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            idx += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
 /// Extends a previously computed Castagnoli CRC-32C checksum over additional `bytes`
@@ -132,11 +144,56 @@ const CRC32C_TABLE: [u32; 256] = {
 #[inline]
 pub fn crc32c_update(current: u32, bytes: &[u8]) -> u32 {
     let mut crc = !current;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let idx = ((crc ^ u32::from(bytes[i])) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
-        i += 1;
+    let (chunks, mut rem) = bytes.as_chunks::<16>();
+    for chunk in chunks {
+        let w0 = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let w1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let w2 = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        let w3 = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+        let p3 = (CRC32C_TABLES[3][(w3 & 0xFF) as usize]
+            ^ CRC32C_TABLES[2][((w3 >> 8) & 0xFF) as usize])
+            ^ (CRC32C_TABLES[1][((w3 >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[0][(w3 >> 24) as usize]);
+        let p2 = (CRC32C_TABLES[7][(w2 & 0xFF) as usize]
+            ^ CRC32C_TABLES[6][((w2 >> 8) & 0xFF) as usize])
+            ^ (CRC32C_TABLES[5][((w2 >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[4][(w2 >> 24) as usize]);
+        let p1 = (CRC32C_TABLES[11][(w1 & 0xFF) as usize]
+            ^ CRC32C_TABLES[10][((w1 >> 8) & 0xFF) as usize])
+            ^ (CRC32C_TABLES[9][((w1 >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[8][(w1 >> 24) as usize]);
+        let hi = (p3 ^ p2) ^ p1;
+        let lo = (CRC32C_TABLES[15][(w0 & 0xFF) as usize]
+            ^ CRC32C_TABLES[14][((w0 >> 8) & 0xFF) as usize])
+            ^ (CRC32C_TABLES[13][((w0 >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[12][(w0 >> 24) as usize]);
+        crc = lo ^ hi;
+    }
+    if let Some((head, tail)) = rem.split_at_checked(8) {
+        let w0 = crc ^ u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let w1 = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        let hi = (CRC32C_TABLES[3][(w1 & 0xFF) as usize]
+            ^ CRC32C_TABLES[2][((w1 >> 8) & 0xFF) as usize])
+            ^ (CRC32C_TABLES[1][((w1 >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[0][(w1 >> 24) as usize]);
+        let lo = (CRC32C_TABLES[7][(w0 & 0xFF) as usize]
+            ^ CRC32C_TABLES[6][((w0 >> 8) & 0xFF) as usize])
+            ^ (CRC32C_TABLES[5][((w0 >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[4][(w0 >> 24) as usize]);
+        crc = lo ^ hi;
+        rem = tail;
+    }
+    if let Some((head, tail)) = rem.split_at_checked(4) {
+        let w0 = crc ^ u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        crc = (CRC32C_TABLES[3][(w0 & 0xFF) as usize]
+            ^ CRC32C_TABLES[2][((w0 >> 8) & 0xFF) as usize])
+            ^ (CRC32C_TABLES[1][((w0 >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[0][(w0 >> 24) as usize]);
+        rem = tail;
+    }
+    for &b in rem {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLES[0][idx];
     }
     !crc
 }
@@ -365,16 +422,14 @@ pub fn encode_tagged_event_frame<T: AsRef<str>>(
     let start = out.len();
     let total_len = WAL_FRAME_HEADER_LEN + body_len;
     out.reserve(total_len);
-    out.extend_from_slice(&(body_len as u32).to_le_bytes());
-    let crc_pos = out.len();
-    out.extend_from_slice(&0u32.to_le_bytes());
-
-    let body_start = out.len();
-    out.push(WAL_RECORD_KIND_TAGGED_EVENT);
-    out.push(0u8);
-    out.extend_from_slice(&(id_bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(&seq_nr.to_le_bytes());
-    out.extend_from_slice(&timestamp_ns.to_le_bytes());
+    let mut prefix = [0u8; WAL_FRAME_HEADER_LEN + WAL_RECORD_META_LEN];
+    prefix[0..4].copy_from_slice(&(body_len as u32).to_le_bytes());
+    prefix[8] = WAL_RECORD_KIND_TAGGED_EVENT;
+    prefix[9] = 0u8;
+    prefix[10..12].copy_from_slice(&(id_bytes.len() as u16).to_le_bytes());
+    prefix[12..20].copy_from_slice(&seq_nr.to_le_bytes());
+    prefix[20..28].copy_from_slice(&timestamp_ns.to_le_bytes());
+    out.extend_from_slice(&prefix);
     out.extend_from_slice(id_bytes);
     out.extend_from_slice(&(unique_tags.len() as u16).to_le_bytes());
     for s in &unique_tags {
@@ -383,8 +438,8 @@ pub fn encode_tagged_event_frame<T: AsRef<str>>(
     }
     out.extend_from_slice(payload);
 
-    let crc = crc32c(&out[body_start..]);
-    out[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
+    let crc = crc32c(&out[start + WAL_FRAME_HEADER_LEN..]);
+    out[start + 4..start + 8].copy_from_slice(&crc.to_le_bytes());
     debug_assert_eq!(out.len() - start, total_len);
     Ok(total_len)
 }
@@ -441,21 +496,19 @@ fn encode_frame_with_kind(
     let start = out.len();
     let total_len = WAL_FRAME_HEADER_LEN + body_len;
     out.reserve(total_len);
-    out.extend_from_slice(&(body_len as u32).to_le_bytes());
-    let crc_pos = out.len();
-    out.extend_from_slice(&0u32.to_le_bytes());
-
-    let body_start = out.len();
-    out.push(kind);
-    out.push(0u8);
-    out.extend_from_slice(&(id_bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(&seq_nr.to_le_bytes());
-    out.extend_from_slice(&timestamp_ns.to_le_bytes());
+    let mut prefix = [0u8; WAL_FRAME_HEADER_LEN + WAL_RECORD_META_LEN];
+    prefix[0..4].copy_from_slice(&(body_len as u32).to_le_bytes());
+    prefix[8] = kind;
+    prefix[9] = 0u8;
+    prefix[10..12].copy_from_slice(&(id_bytes.len() as u16).to_le_bytes());
+    prefix[12..20].copy_from_slice(&seq_nr.to_le_bytes());
+    prefix[20..28].copy_from_slice(&timestamp_ns.to_le_bytes());
+    out.extend_from_slice(&prefix);
     out.extend_from_slice(id_bytes);
     out.extend_from_slice(payload);
 
-    let crc = crc32c(&out[body_start..]);
-    out[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
+    let crc = crc32c(&out[start + WAL_FRAME_HEADER_LEN..]);
+    out[start + 4..start + 8].copy_from_slice(&crc.to_le_bytes());
     debug_assert_eq!(out.len() - start, total_len);
     Ok(total_len)
 }
@@ -773,20 +826,18 @@ pub fn encode_snapshot(
 
     let start = out.len();
     out.reserve(SNAPSHOT_HEADER_LEN + body_len);
-    out.extend_from_slice(&SNAPSHOT_MAGIC);
-    out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-    let crc_pos = out.len();
-    out.extend_from_slice(&0u32.to_le_bytes());
-
-    let body_start = out.len();
-    out.extend_from_slice(&seq_nr.to_le_bytes());
-    out.extend_from_slice(&timestamp_ns.to_le_bytes());
-    out.extend_from_slice(&(id_bytes.len() as u16).to_le_bytes());
+    let mut prefix = [0u8; SNAPSHOT_HEADER_LEN + SNAPSHOT_META_LEN];
+    prefix[0..8].copy_from_slice(&SNAPSHOT_MAGIC);
+    prefix[8..12].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    prefix[16..24].copy_from_slice(&seq_nr.to_le_bytes());
+    prefix[24..32].copy_from_slice(&timestamp_ns.to_le_bytes());
+    prefix[32..34].copy_from_slice(&(id_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&prefix);
     out.extend_from_slice(id_bytes);
     out.extend_from_slice(payload);
 
-    let crc = crc32c(&out[body_start..]);
-    out[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
+    let crc = crc32c(&out[start + SNAPSHOT_HEADER_LEN..]);
+    out[start + 12..start + 16].copy_from_slice(&crc.to_le_bytes());
     Ok(out.len() - start)
 }
 
